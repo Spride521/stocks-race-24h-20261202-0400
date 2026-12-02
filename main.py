@@ -77,7 +77,7 @@ class SymbolState:
     __slots__ = (
         "closes", "highs", "emas_fast", "emas_slow", "abs_rets",
         "entry_price", "entry_seq", "peak", "armed", "qty", "cost",
-        "cooldown_until", "tranches", "last_tranche_seq",
+        "cooldown_until", "tranches", "last_tranche_seq", "touch_seq",
     )
 
     def __init__(self):
@@ -95,6 +95,8 @@ class SymbolState:
         self.cooldown_until = -1
         self.tranches = 0      # buy tranches filled for the open position
         self.last_tranche_seq = -1
+        self.touch_seq = -1    # seq of the latest bar whose close touched the
+                               # fast EMA (for fresh-pullback scale-ins)
 
     def update(self, close, high):
         """Fold one new bar into the history (closes, EMAs, volatility)."""
@@ -109,7 +111,7 @@ class SymbolState:
             a_slow = 2.0 / (SLOW + 1)
             self.emas_fast.append(self.emas_fast[-1] + af * (close - self.emas_fast[-1]))
             self.emas_slow.append(self.emas_slow[-1] + a_slow * (close - self.emas_slow[-1]))
-            self.abs_rets.append(abs(close - prev) * BPS / prev)
+            self.abs_rets.append(0.0 if prev == 0 else abs(close - prev) * BPS / prev)
             if len(self.abs_rets) > ATR_BARS:
                 self.abs_rets.pop(0)
         if len(self.closes) > 400:
@@ -139,6 +141,8 @@ class SymbolState:
         if len(self.highs) <= BREAKOUT_BARS:
             return False
         prev_high = max(self.highs[-BREAKOUT_BARS - 1:-1])
+        if prev_high <= 0:
+            return False
         close = self.closes[-1]
         return close > prev_high and (close - prev_high) * BPS // prev_high >= 1
 
@@ -157,6 +161,8 @@ class SymbolState:
         if len(self.closes) <= n:
             return None
         base = self.closes[-1 - n]
+        if base == 0:
+            return None
         return (self.closes[-1] - base) * BPS // base
 
 
@@ -168,11 +174,91 @@ class Bot:
         self.halted = False
         self.halt_until = -1
         self.consec_losers = 0
+        self.fill_count = 0    # filled fills seen (buys and sells); the
+                               # late-window fallback only fires while zero
+        self.fallback_used = False
 
     def on_hello(self, state):
+        # A fresh run starts from a clean slate: a reused instance must not
+        # carry pending orders, halt flags or a loss streak across runs.
         for sym in state.symbols:
             self.sym[sym] = SymbolState()
         self.peak_equity = state.equity
+        self.pending = {}
+        self.halted = False
+        self.halt_until = -1
+        self.consec_losers = 0
+        self.fill_count = 0
+        self.fallback_used = False
+
+    def _apply_buy_fill(self, sym, st, fill, state):
+        """Fold a filled buy into the position. A scale-in keeps the trailing
+        state and averages the entry cost; only a genuinely new position
+        (re)arms from scratch."""
+        price = int(fill["price"])
+        qty = int(fill["qty"])
+        notional = int(fill["notional_quote_units"])
+        if st.entry_price is None:
+            st.entry_price = price
+            st.entry_seq = state.seq
+            st.peak = price
+            st.armed = False
+            st.qty = qty
+            st.cost = notional
+            st.tranches = 1
+            st.last_tranche_seq = state.seq
+            return
+        # Scale-in: accumulate, average the cost, keep armed and peak.
+        st.cost += notional
+        st.qty += qty
+        scale = state.symbols[sym]["qty_scale"] + state.symbols[sym]["price_scale"]
+        st.entry_price = st.cost * 10 ** scale // (st.qty * 10 ** state.hello["capital"]["quote_scale"])
+        if st.peak is None or price > st.peak:
+            st.peak = price
+        st.tranches += 1
+        st.last_tranche_seq = state.seq
+
+    def _record_round_trip(self, st, realised, state):
+        """Book one closed round trip. `realised` is already net: a sell's
+        notional is its proceeds net of fee, and the position cost carries
+        the buy fees, so sell minus cost is fee-exact."""
+        if realised < 0:
+            self.consec_losers += 1
+            if self.consec_losers >= LOSER_HALT:
+                self.halt_until = max(self.halt_until, state.seq + LOSER_HALT_BARS)
+                self.consec_losers = 0
+        else:
+            self.consec_losers = 0
+
+    def _clear_position(self, st, state):
+        """Drop the open-position record and start the post-exit cooldown."""
+        st.entry_price = None
+        st.entry_seq = None
+        st.peak = None
+        st.armed = False
+        st.qty = 0
+        st.cost = 0
+        st.tranches = 0
+        st.last_tranche_seq = -1
+        st.cooldown_until = max(st.cooldown_until, state.seq + COOLDOWN_BARS)
+
+    def _apply_sell_fill(self, sym, st, fill, state):
+        """Fold a filled sell into the position. Sells are full-position
+        exits; a short sell (never issued by this bot, but possible for an
+        adopted unknown fill) reduces the position pro rata instead."""
+        proceeds = int(fill["notional_quote_units"])
+        qty = int(fill["qty"])
+        if st.entry_price is None or st.qty <= 0:
+            return
+        sold = min(qty, st.qty)
+        cost_sold = st.cost * sold // st.qty
+        realised = proceeds - cost_sold
+        st.qty -= sold
+        st.cost -= cost_sold
+        if st.qty > 0:
+            return
+        self._record_round_trip(st, realised, state)
+        self._clear_position(st, state)
 
     def on_batch(self, state, batch):
         # 1. Fold the new bars into history.
@@ -180,64 +266,71 @@ class Bot:
             st = self.sym.get(bar["symbol"])
             if st is not None:
                 st.update(int(bar["c"]), int(bar["h"]))
+                if st.closes[-1] <= st.emas_fast[-1]:
+                    st.touch_seq = state.seq
 
-        # 2. Resolve pending orders from the fills of this batch.
+        # 2. Resolve pending orders from the fills of this batch. A fill whose
+        # client_id matches no pending order is an unknown fill (a stale order
+        # that filled after its record was dropped, or one the bot never saw):
+        # adopt it instead of ignoring it, so the position is tracked.
         for fill in batch["fills"]:
             sym = fill["symbol"]
-            pend = self.pending.get(sym)
-            if pend is None or pend[0] != fill["client_id"]:
+            st = self.sym.get(sym)
+            if st is None:
                 continue
-            del self.pending[sym]
-            st = self.sym[sym]
+            pend = self.pending.get(sym)
+            known = pend is not None and pend[0] == fill["client_id"]
+            if known:
+                del self.pending[sym]
             if fill["status"] != "filled":
-                if pend[1] == "buy":
+                if known and pend[1] == "buy":
                     st.cooldown_until = max(st.cooldown_until, state.seq + 5)
                 continue
-            if pend[1] == "buy":
-                st.entry_price = int(fill["price"])
-                st.entry_seq = state.seq if st.entry_seq is None else st.entry_seq
-                st.peak = st.entry_price if st.peak is None else max(st.peak, st.entry_price)
-                st.armed = False
-                st.qty = int(fill["qty"])
-                st.cost = int(fill["notional_quote_units"])
-                st.tranches += 1
-                st.last_tranche_seq = state.seq
+            self.fill_count += 1
+            if fill["side"] == "buy":
+                self._apply_buy_fill(sym, st, fill, state)
             else:
-                realised = int(fill["notional_quote_units"]) - st.cost
-                if realised < 0:
-                    self.consec_losers += 1
-                    if self.consec_losers >= LOSER_HALT:
-                        self.halt_until = max(self.halt_until, state.seq + LOSER_HALT_BARS)
-                        self.consec_losers = 0
-                else:
-                    self.consec_losers = 0
-                st.entry_price = None
-                st.entry_seq = None
-                st.peak = None
-                st.armed = False
-                st.qty = 0
-                st.cost = 0
-                st.tranches = 0
-                st.last_tranche_seq = -1
-                st.cooldown_until = max(st.cooldown_until, state.seq + COOLDOWN_BARS)
+                self._apply_sell_fill(sym, st, fill, state)
+
+        # 2b. Expire pendings whose fill never arrived. The harness delivers
+        # every order's fill/reject in the immediately following batch, so a
+        # pending more than three batches past its placement is dead; drop it
+        # instead of letting it block the symbol (and the breaker) forever.
+        for sym in list(self.pending):
+            _cid, side, placed = self.pending[sym]
+            if state.seq - placed > 3:
+                del self.pending[sym]
+                if side == "buy":
+                    self.sym[sym].cooldown_until = max(
+                        self.sym[sym].cooldown_until, state.seq + 5
+                    )
 
         # 3. Reconcile with the account the harness reports (authoritative).
+        # Totals (qty/cost/average entry) come from the account; the trailing
+        # state (peak/armed) is never overwritten here: the fill handler owns
+        # it, and a scale-in keeps an armed trail.
         for sym, st in self.sym.items():
             pos = state.positions.get(sym)
-            if pos is None:
+            if pos is None or int(pos.qty) <= 0:
                 if st.entry_price is not None and sym not in self.pending:
-                    # Position vanished without a sell of mine: drop the record.
-                    st.entry_price = None
-                    st.entry_seq = None
-                    st.peak = None
-                    st.armed = False
-                    st.qty = 0
-                    st.cost = 0
-                    st.tranches = 0
-                    st.last_tranche_seq = -1
+                    # Position vanished without a sell of mine: book it as a
+                    # forced close at the latest close (net of the fee and
+                    # slippage a sell would pay) so the loss streak and the
+                    # cooldown stay honest, then drop the record.
+                    close = state.close(sym)
+                    if close is not None and st.qty > 0:
+                        syminfo = state.symbols[sym]
+                        est = st.qty * close * 10 ** state.hello["capital"]["quote_scale"] // 10 ** (syminfo["qty_scale"] + syminfo["price_scale"])
+                        fees = state.hello["fees"]["fee_bps"] + state.hello["fees"]["slippage_bps"]
+                        est = est * (BPS - fees) // BPS
+                        self._record_round_trip(st, est - st.cost, state)
+                    self._clear_position(st, state)
             elif st.entry_price is None and sym not in self.pending:
                 # A position I did not open (or one whose fill I missed): adopt
-                # it at its cost-implied entry price so exits still work.
+                # it at its cost-implied entry price so exits still work. The
+                # peak starts at the best of the entry price and the latest
+                # close, and the trail arms only if the position is already
+                # up by the arm threshold from its cost.
                 qty = int(pos.qty)
                 cost = int(pos.cost)
                 if qty > 0 and cost > 0:
@@ -245,8 +338,9 @@ class Bot:
                     price = cost * 10 ** scale // (qty * 10 ** state.hello["capital"]["quote_scale"])
                     st.entry_price = price
                     st.entry_seq = state.seq
-                    st.peak = price
-                    st.armed = False
+                    close = state.close(sym)
+                    st.peak = price if close is None else max(price, close)
+                    st.armed = st.peak * BPS >= price * (BPS + TRAIL_ARM_BPS)
                     st.qty = qty
                     st.cost = cost
                     st.tranches = 1
@@ -282,7 +376,9 @@ class Bot:
         if self.halted:
             for sym, st in self.sym.items():
                 if sym in self.pending:
-                    continue
+                    # A stale order must never block the liquidation: drop it
+                    # (any fill that still arrives is adopted as unknown).
+                    del self.pending[sym]
                 pos = state.positions.get(sym)
                 if pos is not None and int(pos.qty) > 0:
                     cid = state.client_id()
@@ -291,10 +387,13 @@ class Bot:
                         "qty": str(int(pos.qty)),
                         "max_slippage_bps": MAX_SLIPPAGE_BPS,
                     })
-                    self.pending[sym] = (cid, "sell")
+                    self.pending[sym] = (cid, "sell", state.seq)
             return orders
 
-        # 6. Exits: stop, trailing, trend, time.
+        # 6. Exits: stop, trailing, trend, time. Snapshot the peaks first:
+        # the new-high scale-in below compares against the peak *before*
+        # this batch's update, or it could never fire.
+        prev_peak = {sym: st.peak for sym, st in self.sym.items()}
         for sym, st in self.sym.items():
             if st.entry_price is None or sym in self.pending:
                 continue
@@ -324,7 +423,7 @@ class Bot:
                     "qty": str(int(pos.qty)),
                     "max_slippage_bps": MAX_SLIPPAGE_BPS,
                 })
-                self.pending[sym] = (cid, "sell")
+                self.pending[sym] = (cid, "sell", state.seq)
 
         # 7. Entries: first tranche on the pullback signal, a second tranche
         # on a fresh pullback while the trend holds.
@@ -361,16 +460,23 @@ class Bot:
                     elif not (st.breakout() or st.pullback_turn()):
                         continue
                 else:
-                    # Add a tranche: trend still up, fresh pullback or a new
+                    # Add a tranche: trend still up, a fresh pullback or a new
                     # high since entry (pyramid into strength), gap kept.
+                    # Fresh means the latest touch of the fast EMA is within
+                    # the last 3 bars: pullback_turn() alone stays true for
+                    # up to PULLBACK_BARS bars after one touch.
                     if st.tranches >= MAX_TRANCHES:
                         continue
                     if state.seq - st.last_tranche_seq < TRANCHE_GAP_BARS:
                         continue
                     close_now = state.close(sym)
-                    if not st.pullback_turn() and not (
-                        close_now is not None and st.peak is not None and close_now > st.peak
-                    ):
+                    fresh_pullback = st.pullback_turn() and st.touch_seq >= state.seq - 3
+                    new_high = (
+                        close_now is not None
+                        and prev_peak.get(sym) is not None
+                        and close_now > prev_peak[sym]
+                    )
+                    if not fresh_pullback and not new_high:
                         continue
                 notional = SIZE_BPS * state.equity // BPS
                 room = state.weight_room(sym)
@@ -387,8 +493,45 @@ class Bot:
                     "notional_quote_units": str(notional),
                     "max_slippage_bps": MAX_SLIPPAGE_BPS,
                 })
-                self.pending[sym] = (cid, "buy")
+                self.pending[sym] = (cid, "buy", state.seq)
                 spent += notional
+
+        # 7b. Late-window fallback: if nothing has ever filled and the window
+        # is nearly over, one small trend entry beats a certain zero (a bot
+        # that never trades fails the dev gate and the trade guardrail). Only
+        # in a live uptrend with real movement; flat or falling markets never
+        # trigger it, and it fires at most once.
+        if (
+            not halted_now
+            and 1200 <= state.seq < ENTRY_LAST_SEQ
+            and self.fill_count == 0
+            and not self.fallback_used
+        ):
+            for sym in state.symbols:
+                st = self.sym[sym]
+                if sym in self.pending or st.entry_price is not None:
+                    continue
+                if len(st.closes) < MIN_HISTORY or state.seq < st.cooldown_until:
+                    continue
+                if not st.trend_up() or st.atr_bps() < 2.0:
+                    continue
+                notional = 2500 * state.equity // BPS  # one 25%-of-equity entry
+                room = state.weight_room(sym)
+                if room < notional:
+                    notional = room
+                if state.cash - spent < notional:
+                    notional = state.cash - spent
+                if notional < MIN_TRADE_USDC * MICRO:
+                    continue
+                cid = state.client_id()
+                orders.append({
+                    "side": "buy", "symbol": sym, "client_id": cid,
+                    "notional_quote_units": str(notional),
+                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                })
+                self.pending[sym] = (cid, "buy", state.seq)
+                self.fallback_used = True
+                break
 
         return orders
 

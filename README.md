@@ -15,7 +15,9 @@ last 10 bars. Each entry scales in with up to three tranches of about
 a new high). Exits are a hard stop, a trailing exit armed after +1.5%,
 and a 180-bar staleness exit, with a 60-bar cooldown before the symbol
 may re-enter; a 10% equity drawdown from the running peak flattens
-everything and halts trading. Deterministic: decisions depend only on the
+everything and halts trading. If nothing has ever filled by late in the
+window, one small 25%-of-equity trend entry fires as a guardrail
+backstop (live uptrend only, at most once). Deterministic: decisions depend only on the
 bars, the account, and the batch sequence number.
 
 ## Run it

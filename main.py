@@ -50,7 +50,10 @@ TRAIL_ARM_BPS = 150    # arm the trailing exit once up this much, bps
 TRAIL_GIVEBACK_BPS = 100  # exit when the close falls this far below the peak
 TIME_EXIT_BARS = 180   # exit a stale position after this many bars
 COOLDOWN_BARS = 60     # bars after an exit before the symbol may re-enter
-ENTRY_LAST_SEQ = 1320  # no new entries in the last 120 bars of the window
+ENTRY_LAST_SEQ = 1250  # no new entries in the last 190 bars, so a position
+                       # always has room to exit on its own before the end
+                       # (an entry later than this would be flattened, and a
+                       # flatten does not count toward the trade guardrail)
 MAX_SLIPPAGE_BPS = 200  # cap on the fill vs the close the order was decided on
 DD_BREAKER_BPS = 1000  # 10% equity drawdown from the running peak: flatten, halt
 LOSER_HALT = 3         # consecutive losing round trips -> halt new entries

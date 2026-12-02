@@ -2,8 +2,10 @@
 
 Speaks agent-fun/bars-replay/v1 through the vendored SDK shim. Long only,
 no leverage, $1,000 of paper money. One independent trend state machine per
-symbol: an EMA trend filter, a breakout-or-pullback entry, and trailing /
-stop / trend / time exits, plus an equity drawdown circuit breaker.
+symbol: an EMA trend filter, a pullback entry that scales in with two
+tranches of 20% of equity, and trailing / stop / time exits, plus an
+equity drawdown circuit breaker. A long cooldown after each exit keeps
+the bot out of the chop that follows a finished run.
 
 Deterministic: every decision is a function of the bars received, the
 account the harness reports, and the batch sequence number. No clock, no
@@ -28,20 +30,26 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bars
 
 # --- Predeclared parameters (one small candidate set; tuned on the dev window) ---
-FAST = 12              # fast EMA span, bars
-SLOW = 48              # slow EMA span, bars
+FAST = 30              # fast EMA span, bars
+SLOW = 120             # slow EMA span, bars
 TREND_LOOKBACK = 10    # bars over which the slow EMA must be rising
 BREAKOUT_BARS = 30     # highest-high lookback for breakout entries
-PULLBACK_BARS = 5      # bars over which a touch of the fast EMA counts
+PULLBACK_BARS = 10     # bars over which a touch of the fast EMA counts
 ATR_BARS = 30          # bars for the mean-absolute-move volatility gauge
-ATR_MIN_BPS = 2.0      # need at least this much 1-minute movement
+ATR_MIN_BPS = 0.7      # need at least this much 1-minute movement; low enough
+                       # that the quiet symbols may trade in active hours
 ATR_MAX_BPS = 40.0     # skip absurdly violent stretches
-SIZE_BPS = 4000        # 40% of equity per entry
-STOP_BPS = 100         # hard stop below the entry fill, bps
-TRAIL_ARM_BPS = 80     # arm the trailing exit once up this much, bps
-TRAIL_GIVEBACK_BPS = 50  # exit when the close falls this far below the peak
-TIME_EXIT_BARS = 360   # exit a stale position after this many bars
-COOLDOWN_BARS = 30     # bars after an exit before the symbol may re-enter
+ENTRY_MODE = "pullback"  # "breakout", "pullback", or "both"
+SIZE_BPS = 1333        # ~13.3% of equity per tranche (up to MAX_TRANCHES per symbol)
+MAX_TRANCHES = 3       # entries scale in: first tranche on the pullback signal,
+                       # more on a fresh pullback or a new high at least
+                       # TRANCHE_GAP_BARS later; total about 40% of equity
+TRANCHE_GAP_BARS = 30  # bars between tranches of one position
+STOP_BPS = 200         # hard stop below the average entry cost, bps
+TRAIL_ARM_BPS = 150    # arm the trailing exit once up this much, bps
+TRAIL_GIVEBACK_BPS = 100  # exit when the close falls this far below the peak
+TIME_EXIT_BARS = 180   # exit a stale position after this many bars
+COOLDOWN_BARS = 60     # bars after an exit before the symbol may re-enter
 ENTRY_LAST_SEQ = 1320  # no new entries in the last 120 bars of the window
 MAX_SLIPPAGE_BPS = 200  # cap on the fill vs the close the order was decided on
 DD_BREAKER_BPS = 1000  # 10% equity drawdown from the running peak: flatten, halt
@@ -49,6 +57,12 @@ LOSER_HALT = 3         # consecutive losing round trips -> halt new entries
 LOSER_HALT_BARS = 120
 MIN_HISTORY = 60       # bars of history before a symbol may trade
 MIN_TRADE_USDC = 100   # skip an entry sized below this (micro-USDC units below)
+MOMO_BARS = 60         # bars for the hourly-momentum entry trigger
+MOMO_MIN_BPS = 0       # >0: enter on hourly momentum alone (>= this many bps
+                       #   over MOMO_BARS bars) instead of breakout/pullback
+TREND_EXIT_ON = False  # exit when the fast EMA crosses back below the slow
+HOUR_START = -1        # UTC hour window for new entries; -1 disables the filter
+HOUR_END = -1
 
 BPS = 10_000
 MICRO = 1_000_000  # micro-USDC per USDC
@@ -60,7 +74,7 @@ class SymbolState:
     __slots__ = (
         "closes", "highs", "emas_fast", "emas_slow", "abs_rets",
         "entry_price", "entry_seq", "peak", "armed", "qty", "cost",
-        "cooldown_until",
+        "cooldown_until", "tranches", "last_tranche_seq",
     )
 
     def __init__(self):
@@ -69,13 +83,15 @@ class SymbolState:
         self.emas_fast = []    # float fast EMA after each bar
         self.emas_slow = []    # float slow EMA after each bar
         self.abs_rets = []     # float |close/prev - 1| in bps, last ATR_BARS
-        self.entry_price = None  # int fill price of the open position
+        self.entry_price = None  # int average-cost price of the open position
         self.entry_seq = None
         self.peak = None       # int highest close since entry
         self.armed = False     # trailing exit armed
         self.qty = 0           # int qty held, per my own fill records
         self.cost = 0          # int notional spent on the open position
         self.cooldown_until = -1
+        self.tranches = 0      # buy tranches filled for the open position
+        self.last_tranche_seq = -1
 
     def update(self, close, high):
         """Fold one new bar into the history (closes, EMAs, volatility)."""
@@ -133,6 +149,13 @@ class SymbolState:
         )
         return touched and self.closes[-1] > self.emas_fast[-1]
 
+    def momo_bps(self, n):
+        """Close vs the close n bars ago, in bps (None without the history)."""
+        if len(self.closes) <= n:
+            return None
+        base = self.closes[-1 - n]
+        return (self.closes[-1] - base) * BPS // base
+
 
 class Bot:
     def __init__(self):
@@ -169,11 +192,13 @@ class Bot:
                 continue
             if pend[1] == "buy":
                 st.entry_price = int(fill["price"])
-                st.entry_seq = state.seq
-                st.peak = st.entry_price
+                st.entry_seq = state.seq if st.entry_seq is None else st.entry_seq
+                st.peak = st.entry_price if st.peak is None else max(st.peak, st.entry_price)
                 st.armed = False
                 st.qty = int(fill["qty"])
                 st.cost = int(fill["notional_quote_units"])
+                st.tranches += 1
+                st.last_tranche_seq = state.seq
             else:
                 realised = int(fill["notional_quote_units"]) - st.cost
                 if realised < 0:
@@ -189,10 +214,11 @@ class Bot:
                 st.armed = False
                 st.qty = 0
                 st.cost = 0
+                st.tranches = 0
+                st.last_tranche_seq = -1
                 st.cooldown_until = max(st.cooldown_until, state.seq + COOLDOWN_BARS)
 
         # 3. Reconcile with the account the harness reports (authoritative).
-        held = {p.symbol: p for p in state.account["positions"]}
         for sym, st in self.sym.items():
             pos = state.positions.get(sym)
             if pos is None:
@@ -204,6 +230,8 @@ class Bot:
                     st.armed = False
                     st.qty = 0
                     st.cost = 0
+                    st.tranches = 0
+                    st.last_tranche_seq = -1
             elif st.entry_price is None and sym not in self.pending:
                 # A position I did not open (or one whose fill I missed): adopt
                 # it at its cost-implied entry price so exits still work.
@@ -218,9 +246,16 @@ class Bot:
                     st.armed = False
                     st.qty = qty
                     st.cost = cost
+                    st.tranches = 1
+                    st.last_tranche_seq = state.seq
             elif st.entry_price is not None:
                 st.qty = int(pos.qty)
                 st.cost = int(pos.cost)
+                if st.qty > 0 and st.cost > 0:
+                    # Keep the exit anchor on the true average cost, which
+                    # moves when a second tranche is added.
+                    scale = state.symbols[sym]["qty_scale"] + state.symbols[sym]["price_scale"]
+                    st.entry_price = st.cost * 10 ** scale // (st.qty * 10 ** state.hello["capital"]["quote_scale"])
 
         # 4. Equity peak and the drawdown circuit breaker.
         if state.equity > self.peak_equity:
@@ -247,14 +282,13 @@ class Bot:
                     continue
                 pos = state.positions.get(sym)
                 if pos is not None and int(pos.qty) > 0:
+                    cid = state.client_id()
                     orders.append({
-                        "side": "sell", "symbol": sym,
+                        "side": "sell", "symbol": sym, "client_id": cid,
                         "qty": str(int(pos.qty)),
                         "max_slippage_bps": MAX_SLIPPAGE_BPS,
                     })
-                    self.pending[sym] = (state.client_id(), "sell")
-                    # client_id() above already consumed an id; use the one sent.
-                    orders[-1]["client_id"] = self.pending[sym][0]
+                    self.pending[sym] = (cid, "sell")
             return orders
 
         # 6. Exits: stop, trailing, trend, time.
@@ -276,7 +310,7 @@ class Bot:
                 sell = True  # hard stop
             elif st.armed and close * BPS <= st.peak * (BPS - TRAIL_GIVEBACK_BPS):
                 sell = True  # trailing exit
-            elif len(st.emas_fast) > 1 and st.emas_fast[-1] < st.emas_slow[-1]:
+            elif TREND_EXIT_ON and len(st.emas_fast) > 1 and st.emas_fast[-1] < st.emas_slow[-1]:
                 sell = True  # trend turned
             elif st.entry_seq is not None and state.seq - st.entry_seq >= TIME_EXIT_BARS:
                 sell = True  # stale position
@@ -289,24 +323,52 @@ class Bot:
                 })
                 self.pending[sym] = (cid, "sell")
 
-        # 7. Entries.
+        # 7. Entries: first tranche on the pullback signal, a second tranche
+        # on a fresh pullback while the trend holds.
         if not halted_now and state.seq < ENTRY_LAST_SEQ:
+            hour = (batch["t"] // 3600000) % 24 if HOUR_START >= 0 else -1
+            hour_ok = HOUR_START < 0 or HOUR_START <= hour < HOUR_END
             spent = 0
             for sym in state.symbols:
                 st = self.sym[sym]
-                if st.entry_price is not None or sym in self.pending:
-                    continue
-                if state.seq < st.cooldown_until:
+                if sym in self.pending:
                     continue
                 if len(st.closes) < MIN_HISTORY:
+                    continue
+                if not hour_ok:
                     continue
                 atr = st.atr_bps()
                 if atr < ATR_MIN_BPS or atr > ATR_MAX_BPS:
                     continue
                 if not st.trend_up():
                     continue
-                if not (st.breakout() or st.pullback_turn()):
-                    continue
+                if st.entry_price is None:
+                    if state.seq < st.cooldown_until:
+                        continue
+                    if MOMO_MIN_BPS > 0:
+                        momo = st.momo_bps(MOMO_BARS)
+                        if momo is None or momo < MOMO_MIN_BPS:
+                            continue
+                    elif ENTRY_MODE == "breakout":
+                        if not st.breakout():
+                            continue
+                    elif ENTRY_MODE == "pullback":
+                        if not st.pullback_turn():
+                            continue
+                    elif not (st.breakout() or st.pullback_turn()):
+                        continue
+                else:
+                    # Add a tranche: trend still up, fresh pullback or a new
+                    # high since entry (pyramid into strength), gap kept.
+                    if st.tranches >= MAX_TRANCHES:
+                        continue
+                    if state.seq - st.last_tranche_seq < TRANCHE_GAP_BARS:
+                        continue
+                    close_now = state.close(sym)
+                    if not st.pullback_turn() and not (
+                        close_now is not None and st.peak is not None and close_now > st.peak
+                    ):
+                        continue
                 notional = SIZE_BPS * state.equity // BPS
                 room = state.weight_room(sym)
                 if room < notional:

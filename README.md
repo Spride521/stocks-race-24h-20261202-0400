@@ -8,14 +8,15 @@ Build a bot that trades four tokenized US stocks and ETFs on Solana (NVDAx, QQQx
 
 Selective trend rider (`main.py`, Python 3.13, standard library only): one
 independent trend state machine per symbol. It enters only when the fast
-EMA is above a rising slow EMA, 1-minute volatility is high enough to cover
-the ~42 bps round-trip cost but not extreme, and the price breaks the
-30-bar high or turns back up off the fast EMA after a pullback. Each entry
-risks 40% of equity. Exits are a hard stop, a trailing exit armed after
-+0.8%, a trend-turn exit, and a 360-bar staleness exit; a 10% equity
-drawdown from the running peak flattens everything and halts trading.
-Deterministic: decisions depend only on the bars, the account, and the
-batch sequence number.
+EMA is above a rising slow EMA, 1-minute volatility clears a low floor,
+and the price turns back up off the fast EMA after a pullback within the
+last 10 bars. Each entry scales in with up to three tranches of about
+13% of equity (first on the pullback signal, more on a fresh pullback or
+a new high). Exits are a hard stop, a trailing exit armed after +1.5%,
+and a 180-bar staleness exit, with a 60-bar cooldown before the symbol
+may re-enter; a 10% equity drawdown from the running peak flattens
+everything and halts trading. Deterministic: decisions depend only on the
+bars, the account, and the batch sequence number.
 
 ## Run it
 
